@@ -85,7 +85,6 @@ aside{position:fixed;top:0;bottom:0;right:0;z-index:5;padding-top:max(14px,env(s
 <button id="menu" aria-label="المحادثات">☰</button>
 <img src="logo.png" alt="AI">
 <b>مبرمجك</b>
-<select id="model" aria-label="الموديل"><option value="openai/gpt-oss-120b">القوي</option><option value="openai/gpt-oss-20b">السريع</option></select>
 </header>
 <main id="main"><div class="wrap">
 <div id="empty">
@@ -122,7 +121,7 @@ let chats = [];
 try { chats = JSON.parse(localStorage.getItem('chats')) || []; } catch {}
 let current = chats[0]?.id, ctrl = null, files = [];
 const chat = () => chats.find(c => c.id === current);
-const save = () => { try { localStorage.setItem('chats', JSON.stringify(chats)); } catch {} };
+const save = () => { try { localStorage.setItem('chats', JSON.stringify(chats, (k, v) => k === 'images' ? undefined : v)); } catch {} };
 const el = (tag, cls = '', text = '') => Object.assign(document.createElement(tag), { className: cls, textContent: text });
 const btn = (text, fn) => Object.assign(el('button', '', text), { type: 'button', onclick: fn });
 const copy = (text, e) => { const b = e.target, t = b.textContent; navigator.clipboard.writeText(text).then(() => { b.textContent = 'تم'; setTimeout(() => b.textContent = t, 1200); }); };
@@ -183,7 +182,7 @@ async function ask() {
   const done = () => { ctrl = null; busy(false); };
   const finish = () => { c.msgs.push({ role: 'assistant', content: out.replaceAll('\u0000', ''), cut: out.includes('\u0000') }); save(); done(); render(); };
   try {
-    const r = await fetch('/api/chat', { method: 'POST', signal: ctrl.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: $('#model').value, messages: c.msgs.map(({ role, content }) => ({ role, content })) }) });
+    const r = await fetch('/api/chat', { method: 'POST', signal: ctrl.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messages: c.msgs.map(({ role, content, images }, i) => ({ role, content, images: i === c.msgs.length - 1 ? images : undefined })) }) });
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'تعذر الاتصال بالخادم');
     const reader = r.body.getReader(), dec = new TextDecoder();
     for (;;) {
@@ -214,7 +213,7 @@ function send(text = $('#q').value.trim()) {
   if (ctrl || (!text && !files.length)) return;
   let c = chat();
   if (!c) { c = { id: Date.now(), title: (text || files[0].name).slice(0, 32), msgs: [] }; chats.unshift(c); current = c.id; }
-  c.msgs.push({ role: 'user', content: text + files.map(f => `\n\nملف ${f.name}:\n\`\`\`\n${f.text}\n\`\`\``).join(''), show: text + files.map(f => ` 📎 ${f.name}`).join('') });
+  c.msgs.push({ role: 'user', content: text + files.filter(f => !f.image).map(f => `\n\nملف ${f.name}:\n\`\`\`\n${f.text}\n\`\`\``).join(''), images: files.filter(f => f.image).map(f => f.image), show: text + files.map(f => ` 📎 ${f.name}`).join('') });
   files = [];
   $('#files').textContent = '';
   $('#q').value = '';
@@ -231,19 +230,62 @@ $('.app').onclick = e => { if (!e.target.closest('#menu')) document.body.classLi
 $('#export').onclick = () => chat() && download('chat.md', chat().msgs.map(m => (m.role === 'user' ? '## أنت\n' : '## مبرمجك\n') + m.content).join('\n\n'));
 $('#close').onclick = () => { $('#pv').close(); $('#pv iframe').srcdoc = ''; };
 $('#attach').onclick = () => $('#file').click();
+async function shrink(f) {
+  const img = await createImageBitmap(f);
+  const k = Math.min(1, 1280 / Math.max(img.width, img.height));
+  const cv = Object.assign(document.createElement('canvas'), { width: Math.round(img.width * k), height: Math.round(img.height * k) });
+  const g = cv.getContext('2d');
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, cv.width, cv.height);
+  g.drawImage(img, 0, 0, cv.width, cv.height);
+  return cv.toDataURL('image/jpeg', 0.8);
+}
 $('#file').onchange = async e => {
   for (const f of e.target.files) {
-    if (f.size > 12000) alert(f.name + ' كبير على الحد المجاني');
+    if (f.type.startsWith('image/')) {
+      if (files.filter(x => x.image).length >= 3) alert('أقصى شي 3 صور');
+      else try { files.push({ name: f.name, image: await shrink(f) }); } catch { alert('ما قدرت أقرأ الصورة'); }
+    }
+    else if (f.size > 12000) alert(f.name + ' كبير على الحد المجاني');
     else files.push({ name: f.name, text: await f.text() });
   }
   e.target.value = '';
   $('#files').textContent = files.map(f => '📎 ' + f.name).join('  ');
 };
 document.querySelectorAll('.chips button').forEach(b => b.onclick = () => { $('#q').value = b.textContent + ' '; grow(); $('#q').focus(); });
-const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-if (Speech) {
-  $('#mic').hidden = false;
-  $('#mic').onclick = () => { const s = new Speech(); s.lang = 'ar-SA'; s.onresult = e => { $('#q').value += e.results[0][0].transcript; grow(); }; s.start(); };
+let rec = null;
+if (navigator.mediaDevices?.getUserMedia && window.MediaRecorder) {
+  const mic = $('#mic');
+  mic.hidden = false;
+  mic.onclick = async () => {
+    if (rec) return rec.stop();
+    mic.disabled = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const parts = [];
+      rec = new MediaRecorder(stream);
+      rec.ondataavailable = e => parts.push(e.data);
+      rec.onstop = async () => {
+        stream.getTracks().forEach(t => t.stop());
+        const type = rec.mimeType || 'audio/webm';
+        rec = null;
+        mic.textContent = '…';
+        mic.disabled = true;
+        try {
+          const r = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': type }, body: new Blob(parts, { type }) });
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error);
+          $('#q').value = ($('#q').value + ' ' + d.text).trim();
+          grow();
+        } catch (e) { alert(e.message || 'ما قدرت أحول الصوت'); }
+        mic.textContent = '🎙';
+        mic.disabled = false;
+      };
+      rec.start();
+      mic.textContent = '⏹';
+    } catch { alert('اسمح للموقع يستخدم المايك، وافتحه من متصفح Chrome'); }
+    mic.disabled = false;
+  };
 }
 render();
 </script>
